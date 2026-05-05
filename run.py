@@ -10,11 +10,18 @@ months_uzb = ['Yanvar', 'Fevral', 'Mart', 'Aprel', 'May', 'Iyun',
               'Iyul', 'Avgust', 'Sentyabr', 'Oktyabr', 'Noyabr', 'Dekabr']
 name_column = 'Familiya-ism'
 year_column = 'Yil'
+limit_column = 'Limit'
+leftover_column = 'Qolgan' # Ishlatilmay qolgan qism
 
-def predict_smart_seasonal(person_data):
+def predict_with_balance(person_data):
     person_data = person_data.sort_values(by=year_column)
     
-    # Tarixiy ma'lumotlarni yig'ish
+    # Oxirgi yilgi limit va qolgan summani aniqlaymiz
+    last_year_row = person_data.iloc[-1]
+    limit_val = float(last_year_row[limit_column]) if pd.notna(last_year_row[limit_column]) else 0
+    leftover_val = float(last_year_row[leftover_column]) if pd.notna(last_year_row[leftover_column]) else 0
+    
+    # Tarixiy ma'lumotlar (Time Series)
     history = []
     for _, row in person_data.iterrows():
         m_data = pd.to_numeric(row[months_uzb], errors='coerce').fillna(0).values
@@ -23,70 +30,58 @@ def predict_smart_seasonal(person_data):
     y = np.array(history)
     X = np.arange(len(y)).reshape(-1, 1)
     
-    # Trendni aniqlash
+    # 1. Bazaviy Trend Modeli
     model = LinearRegression()
     model.fit(X, y)
     
-    # Kelgusi yil uchun bazaviy bashorat
     future_X = np.arange(len(y), len(y) + 12).reshape(-1, 1)
-    base_prediction = model.predict(future_X)
+    prediction = model.predict(future_X)
     
-    # --- AQLLI FILTR (Mavsumiylikni aniq saqlash) ---
-    # Har bir oy uchun shaxsning tarixiy odatini tekshiramiz
-    final_pred = np.zeros(12)
+    # 2. Mavsumiylikni saqlash
+    last_year_actual = y[-12:]
+    last_year_trend = model.predict(X[-12:])
+    seasonality = last_year_actual - last_year_trend
     
+    final_pred = prediction + seasonality
+    final_pred = np.maximum(final_pred, 0)
+    
+    # 3. --- LIMIT BALANS MANTIQI ---
+    # Agar foydalanuvchi limitini to'liq ishlatmagan bo'lsa (leftover_val > 0)
+    # Ushbu qolgan summani kelgusi yilning pul olinadigan oylariga qo'shish
+    active_months_count = np.count_nonzero(last_year_actual > 0)
+    
+    if leftover_val > 0 and active_months_count > 0:
+        # Har bir "faol" oyga qolgan summani teng taqsimlaymiz
+        bonus_per_month = leftover_val / active_months_count
+        for i in range(12):
+            if last_year_actual[i] > 0:
+                final_pred[i] += bonus_per_month
+
+    # Faqat tarixda harakat bo'lgan oylarni qoldirish
     for i in range(12):
-        # Shaxs tarixida shu oyda (masalan, har yilgi Yanvarda) pul olganmi?
-        # i, i+12, i+24... indekslarni tekshiramiz
-        monthly_history = y[i::12] 
-        
-        if monthly_history.max() > 0:
-            # Agar tarixda shu oyda harakat bo'lgan bo'lsa, trendni hisoblaymiz
-            # Oxirgi yilgi qiymat va trend farqini (seasonality) qo'shamiz
-            last_val = monthly_history[-1]
-            last_trend = model.predict([[len(y) - 12 + i]])[0]
-            season_offset = last_val - last_trend
-            
-            final_pred[i] = base_prediction[i] + season_offset
-        else:
-            # Agar tarixda bu oyda doim 0 bo'lsa, bashorat ham 0 bo'ladi
+        if last_year_actual[i] == 0:
             final_pred[i] = 0
             
-    # Natijani yaxlitlash (round) va manfiylarni yo'qotish
-    return np.round(np.maximum(final_pred, 0)).astype(int)
+    return np.round(final_pred).astype(int)
 
-# 2. Dinamik yilni aniqlash
+# 2. Asosiy jarayon
 max_year = int(df[year_column].max())
 prediction_year = max_year + 1
-
-print(f"Tahlil qilinmoqda: {max_year} -> {prediction_year}")
-
-# 3. Hisoblash
 unique_names = df[name_column].dropna().unique()
 results = []
 
 for name in unique_names:
     person_df = df[df[name_column] == name]
-    
     try:
-        pred_values = predict_smart_seasonal(person_df)
-        
-        row_res = {
-            name_column: name,
-            'Tahlil_yillari': f"{int(person_df[year_column].min())}-{max_year}",
-            'Bashorat_yili': prediction_year
-        }
-        
+        pred_values = predict_with_balance(person_df)
+        res = {name_column: name, 'Bashorat_yili': prediction_year}
         for i, m in enumerate(months_uzb):
-            row_res[m] = pred_values[i] # Endi bu butun son (int)
-            
-        results.append(row_res)
-    except Exception as e:
+            res[m] = pred_values[i]
+        results.append(res)
+    except:
         continue
 
-# 4. Saqlash
+# 3. Saqlash va Pushga tayyorlash
 predict_df = pd.DataFrame(results)
-output_name = f'Bashorat_{prediction_year}_yaxlit.xlsx'
-predict_df.to_excel(output_name, index=False)
-
-print(f"Tayyor! Fayl: {output_name}")
+predict_df.to_excel(f'Bashorat_{prediction_year}_balanslangan.xlsx', index=False)
+print(f"Balanslangan bashorat tayyor!")
